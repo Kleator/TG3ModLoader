@@ -22,13 +22,19 @@ namespace TG3ModLoader.Gui
         ToolConfig cfg;
         List<ModInfo> catalog = new List<ModInfo>();
         ReportData last;
-        string lastFingerprint;
-        bool busy, upToDate, statusKnown, firstStart;
+        string lastFingerprint, lastQuickFingerprint;
+        bool busy, loading, shown, upToDate, statusKnown, firstStart;
         string transientTitle, transientDetail;
         DateTime transientUntil;
+        /// <summary>Questions that wait until the window is on the screen (a dialog before that has no taskbar button and can hide behind other windows).</summary>
+        Action afterShown;
+        StreamWriter fileLog;
 
         readonly Timer statusTimer = new Timer { Interval = 300 };
-        int statusRequest;
+        int statusRequest, reloadRequest;
+        System.Threading.CancellationTokenSource statusCancel;
+
+        const string NoModsText = "No mods found. Subscribe to mods in the Steam Workshop, then click Rescan.";
 
         // Layout
         HeaderBar header;
@@ -49,6 +55,7 @@ namespace TG3ModLoader.Gui
         public MainForm(string toolDir)
         {
             this.toolDir = toolDir;
+            OpenFileLog();
             Text = "TG3 ModLoader";
             AutoScaleMode = AutoScaleMode.None;
             Font = Theme.Body;
@@ -59,6 +66,9 @@ namespace TG3ModLoader.Gui
             DoubleBuffered = true;
             BuildLayout();
             ApplyTheme();
+            header.Version = "Version " + Builder.ToolVersion;
+            Log("TG3 ModLoader " + Builder.ToolVersion + " - " + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
+            if (GameEnv.RunsOnWine) Log("Running on Linux through Wine/Proton (e.g. Steam Deck) - this is experimental, please report problems.");
             statusTimer.Tick += (s, e) => { statusTimer.Stop(); ComputeStatus(); };
             Theme.Changed += ApplyTheme;
             Load += (s, e) => { Theme.StartWatching(this); Reload(true); };
@@ -113,7 +123,7 @@ namespace TG3ModLoader.Gui
             btnFromLauncher = Ghost("Use Mod Launcher selection", Theme.GSync, (s, e) => ImportLauncher());
             btnRescan = Ghost("Rescan", Theme.GRefresh, (s, e) => Reload(false));
             modsTools.Controls.AddRange(new Control[] { btnAll, btnNone, btnFromLauncher, btnRescan });
-            modList = new ModListView { Dock = DockStyle.Fill, Subtitle = SubtitleFor, EmptyText = "No mods found. Subscribe to mods in the Steam Workshop, then click Rescan." };
+            modList = new ModListView { Dock = DockStyle.Fill, Subtitle = SubtitleFor, EmptyText = "Looking for your mods…" };
             modList.Toggled += row => { if (busy) return; row.Sel.Enabled = !row.Sel.Enabled; SaveConfig(); FillMods(row.Sel); ScheduleStatus(); };
             modList.Moved += MoveMod;
             modList.MenuRequested += (row, pt) => ShowModMenu(row, pt);
@@ -218,6 +228,7 @@ namespace TG3ModLoader.Gui
             AddItem(moreMenu, "Open report", Theme.GDocument, (s, e) => OpenReport());
             AddItem(moreMenu, "Open the combined mod folder", Theme.GFolder, (s, e) => OpenPath(env?.OutputModDir));
             AddItem(moreMenu, "Open the Steam Workshop mods folder", Theme.GFolder, (s, e) => OpenPath(env?.WorkshopDir));
+            AddItem(moreMenu, "Open the settings and log folder", Theme.GFolder, (s, e) => OpenPath(env?.DataDir ?? GameEnv.DataDirFor(toolDir)));
             moreMenu.Items.Add(new ToolStripSeparator());
             AddItem(moreMenu, "Remove from the Mod Launcher", Theme.GClear, (s, e) => Unregister());
             moreMenu.Items.Add(new ToolStripSeparator());
@@ -277,62 +288,134 @@ namespace TG3ModLoader.Gui
 
         // ================= Data =================
 
+        /// <summary>What <see cref="Reload"/> reads on a background thread.</summary>
+        sealed class Loaded
+        {
+            public ToolConfig Config;
+            public GameEnv Env;
+            public List<ModInfo> Catalog;
+            public Dictionary<string, object> Manifest;
+            public ReportData Last;
+            public string ReportError;
+        }
+
+        /// <summary>
+        /// Finds the game, the mods and the last combine. This runs on a background thread so that the window is on the
+        /// screen right away - looking through the mods' folders can take a while on a hard disk.
+        /// </summary>
         void Reload(bool firstLoad)
         {
-            try
+            int request = ++reloadRequest;
+            CancelStatusCheck();
+            loading = true;
+            SetBusy(true, "Looking for your mods…", "This can take a moment the first time after starting Windows, especially when your games are on a hard disk.");
+            modList.EmptyText = "Looking for your mods…";
+            modList.Invalidate();
+            var sw = Stopwatch.StartNew();
+            string dir = toolDir;
+            Task.Run(() => LoadState(dir, firstLoad)).ContinueWith(t =>
             {
-                var c0 = ToolConfig.Load(Path.Combine(GameEnv.DataDirFor(toolDir), "ModLoader.config.json"));
-                env = GameEnv.Detect(toolDir, c0.GameDir, c0.WorkshopDir);
-                var lc = LauncherConfig.Load(GameEnv.LauncherModsYml);
-                catalog = env.WorkshopFound || lc.Entries.Count > 0 ? ModCatalog.Scan(env, lc) : new List<ModInfo>();
-                cfg = c0;
-                if (!cfg.Exists)
+                if (request != reloadRequest || IsDisposed) return;
+                loading = false;
+                SetBusy(false);
+                modList.EmptyText = NoModsText;
+                modList.Invalidate();
+                if (t.IsFaulted)
+                {
+                    var ex = t.Exception.GetBaseException();
+                    Log("Error while looking for the mods: " + ex);
+                    banner.Set(BannerKind.Danger, "Your mods could not be read", ex.Message + " The Activity tab has details. Click Rescan (F5) to try again.");
+                    return;
+                }
+                Apply(t.Result, firstLoad, sw.Elapsed);
+            }, TaskScheduler.FromCurrentSynchronizationContext());
+        }
+
+        static Loaded LoadState(string toolDir, bool firstLoad)
+        {
+            var s = new Loaded();
+            s.Config = ToolConfig.Load(Path.Combine(GameEnv.DataDirFor(toolDir), "ModLoader.config.json"));
+            s.Env = GameEnv.Detect(toolDir, s.Config.GameDir, s.Config.WorkshopDir);
+            var lc = LauncherConfig.Load(GameEnv.LauncherModsYml);
+            s.Catalog = s.Env.WorkshopFound || lc.Entries.Count > 0 ? ModCatalog.Scan(s.Env, lc) : new List<ModInfo>();
+            s.Manifest = Builder.ReadManifest(s.Env);
+            s.Last = ReportData.FromManifest(s.Manifest);
+            if (firstLoad && s.Last != null) s.ReportError = RefreshOutdatedReport(s.Env, s.Last);
+            return s;
+        }
+
+        void Apply(Loaded s, bool firstLoad, TimeSpan took)
+        {
+            env = s.Env;
+            catalog = s.Catalog;
+            cfg = s.Config;
+            last = s.Last;
+            lastFingerprint = s.Manifest?.Str("fingerprint");
+            lastQuickFingerprint = s.Manifest?.Str("quickFingerprint");
+            header.Version = "Version " + Builder.ToolVersion;
+            header.Invalidate();
+            if (firstLoad)
+            {
+                Log("Game folder:     " + (env.GameDir ?? "not found"));
+                Log("Workshop folder: " + (env.WorkshopDir ?? "not found"));
+                if (env.InstalledFromWorkshop) Log("Settings and the combined mod: " + env.DataDir + " (this copy is Steam Workshop item " + env.WorkshopItemId + ")");
+                if (cfg.LoadProblem != null) Log(cfg.LoadProblem);
+                if (s.ReportError != null) Log("Could not update the report: " + s.ReportError);
+            }
+            string settingsProblem = null;
+            if (!cfg.Exists)
+            {
+                int restored = cfg.LoadProblem != null ? cfg.RestoreFromManifest(catalog, s.Manifest) : 0;
+                if (restored > 0)
+                {
+                    Log("Took over the mods, their order and the conflict choices of the last combine (" + restored + ").");
+                    settingsProblem = cfg.LoadProblem + "\n\nThe mods, their order and the conflict choices of your last combine were taken over.";
+                }
+                else
                 {
                     int n = cfg.ImportFromLauncher(catalog);
-                    SaveConfig();
-                    firstStart = firstLoad;
-                    Log("First start: took over the mods that are switched on in the Mod Launcher (" + n + ").");
+                    firstStart = firstLoad && cfg.LoadProblem == null;
+                    Log((cfg.LoadProblem == null ? "First start" : "Fresh settings") + ": took over the mods that are switched on in the Mod Launcher (" + n + ").");
+                    if (cfg.LoadProblem != null)
+                        settingsProblem = cfg.LoadProblem + "\n\nThe mods that are switched on in the Mod Launcher were taken over. Please check your selection and the order.";
                 }
-                else cfg.Reconcile(catalog);
-                var man = Builder.ReadManifest(env);
-                last = ReportData.FromManifest(man);
-                lastFingerprint = man?.Str("fingerprint");
-                if (firstLoad) RefreshOutdatedReport();
-                header.Version = "Version " + Builder.ToolVersion;
-                if (firstLoad)
+                SaveConfig();
+            }
+            else cfg.Reconcile(catalog);
+            Log(catalog.Count + " mod(s) found in " + took.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " s, " + SelectedCount + " selected for combining." +
+                (last == null ? " Not combined yet." : " Last combine: " + last.BuiltAt.ToString("yyyy-MM-dd HH:mm") + "."));
+            FillMods();
+            FillConflicts();
+            statusKnown = false;
+            UpdateStatus();
+            ComputeStatus();
+            if (firstLoad)
+                WhenShown(() =>
                 {
-                    Log("TG3 ModLoader " + Builder.ToolVersion + " - " + DateTime.Now.ToString("yyyy-MM-dd HH:mm"));
-                    Log("Game folder:     " + (env.GameDir ?? "not found"));
-                    Log("Workshop folder: " + (env.WorkshopDir ?? "not found"));
-                    if (env.InstalledFromWorkshop) Log("Settings and the combined mod: " + env.DataDir + " (this copy is Steam Workshop item " + env.WorkshopItemId + ")");
-                }
-                Log(catalog.Count + " mod(s) found, " + SelectedCount + " selected for combining." +
-                    (last == null ? " Not combined yet." : " Last combine: " + last.BuiltAt.ToString("yyyy-MM-dd HH:mm") + "."));
-                FillMods();
-                FillConflicts();
-                statusKnown = false;
-                UpdateStatus();
-                ComputeStatus();
-                if (firstLoad) { CheckLauncherState(); OfferShortcut(); }
-            }
-            catch (Exception ex)
-            {
-                Log("Error while scanning: " + ex);
-                ThemedDialog.Show(this, BannerKind.Danger, "Something went wrong", ex.Message);
-            }
+                    if (settingsProblem != null) ThemedDialog.Show(this, BannerKind.Warning, "Your settings could not be read", settingsProblem);
+                    CheckLauncherState();
+                    OfferShortcut();
+                });
+        }
+
+        /// <summary>Runs <paramref name="a"/> once the window is on the screen.</summary>
+        void WhenShown(Action a)
+        {
+            if (shown) BeginInvoke(a);
+            else afterShown += a;
         }
 
         /// <summary>After an update of the ModLoader the report file on disk still has the old layout - write it again.</summary>
-        void RefreshOutdatedReport()
+        static string RefreshOutdatedReport(GameEnv env, ReportData last)
         {
-            if (last == null) return;
             try
             {
                 var report = new FileInfo(env.ReportPath);
-                if (report.Exists && report.LastWriteTimeUtc >= File.GetLastWriteTimeUtc(Application.ExecutablePath)) return;
+                if (report.Exists && report.LastWriteTimeUtc >= File.GetLastWriteTimeUtc(Application.ExecutablePath)) return null;
                 ReportWriter.Write(env.ReportPath, last, env);
+                return null;
             }
-            catch (Exception ex) { Log("Could not update the report: " + ex.Message); }
+            catch (Exception ex) { return ex.Message; }
         }
 
         void CheckLauncherState()
@@ -546,18 +629,90 @@ namespace TG3ModLoader.Gui
             UpdateStatus();
         }
 
+        sealed class StatusCheck
+        {
+            public bool UpToDate, FileByFile;
+            public string Quick;
+        }
+
+        /// <summary>
+        /// Finds out whether the last combine is still up to date. Usually instant: Steam Workshop mods are compared by the
+        /// version Steam has installed. Only if the last combine has no quick fingerprint of the current format yet (it was
+        /// made by version 1.3.0 or older) every file is compared once - the quick fingerprint is then stored for the next start.
+        /// </summary>
         void ComputeStatus()
         {
             int request = ++statusRequest;
+            CancelStatusCheck();
+            if (env == null || cfg == null) return;
+            if (lastFingerprint == null || SelectedCount == 0)
+            {
+                // Nothing to compare with: the banner says "Not combined yet" or "Choose your mods".
+                upToDate = false;
+                statusKnown = true;
+                UpdateStatus();
+                return;
+            }
             var snapshot = cfg.Clone();
             var e = env;
-            Task.Run(() => { try { return new Builder(e, snapshot, null).CurrentFingerprint(); } catch { return null; } }).ContinueWith(t =>
+            string storedExact = lastFingerprint, storedQuick = lastQuickFingerprint;
+            var cancel = statusCancel = new System.Threading.CancellationTokenSource();
+            var token = cancel.Token;
+            var sw = Stopwatch.StartNew();
+            Task.Run(() =>
             {
-                if (request != statusRequest || IsDisposed) return;
-                upToDate = t.Result != null && t.Result == lastFingerprint;
+                var b = new Builder(e, snapshot, null);
+                string quick = null;
+                try { quick = b.QuickFingerprint(); } catch { }
+                bool comparable = storedQuick != null && storedQuick.StartsWith(Builder.QuickFormat, StringComparison.Ordinal);
+                if (quick != null && comparable) return new StatusCheck { UpToDate = quick == storedQuick, Quick = quick };
+                string exact = b.CurrentFingerprint((done, total) => CheckProgress(request, done, total), token);
+                return new StatusCheck { UpToDate = exact == storedExact, Quick = quick, FileByFile = true };
+            }, token).ContinueWith(t =>
+            {
+                if (request != statusRequest || IsDisposed || t.IsCanceled) return;
+                if (t.IsFaulted)
+                {
+                    Log("Could not check whether your mods changed: " + t.Exception.GetBaseException().Message);
+                    upToDate = false;
+                }
+                else
+                {
+                    var r = t.Result;
+                    upToDate = r.UpToDate;
+                    if (r.FileByFile)
+                    {
+                        Log("Compared your mods with the last combine file by file (" + sw.Elapsed.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " s): " +
+                            (r.UpToDate ? "up to date." : "something changed."));
+                        // The inputs are those of the last combine: from now on the quick check is enough.
+                        if (r.UpToDate && !busy && Builder.StoreQuickFingerprint(env, storedExact, r.Quick)) lastQuickFingerprint = r.Quick;
+                    }
+                }
                 statusKnown = true;
                 UpdateStatus();
             }, TaskScheduler.FromCurrentSynchronizationContext());
+        }
+
+        void CancelStatusCheck()
+        {
+            statusCancel?.Cancel();
+            statusCancel = null;
+        }
+
+        /// <summary>Progress of a file-by-file check (called on a background thread).</summary>
+        void CheckProgress(int request, int done, int total)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (request != statusRequest || statusKnown || busy) return;
+                    banner.Set(BannerKind.Neutral, "Checking your mods…",
+                        "Comparing mod " + (done + 1) + " of " + total + " with your last combine. This full check is only needed once after an update of the ModLoader.");
+                }));
+            }
+            catch (InvalidOperationException) { }
         }
 
         int SelectedCount => cfg?.Mods.Count(s => s.Enabled && (Info(s.Id)?.Mergeable ?? false) && !(Info(s.Id)?.Missing ?? true)) ?? 0;
@@ -625,10 +780,35 @@ namespace TG3ModLoader.Gui
 
         void Log(string s)
         {
-            if (InvokeRequired) { BeginInvoke(new Action<string>(Log), s); return; }
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action<string>(Log), s); }
+                catch (InvalidOperationException) { } // the window was closed meanwhile
+                return;
+            }
             logBox.AppendText(s + Environment.NewLine);
+            try { fileLog?.WriteLine(DateTime.Now.ToString("HH:mm:ss.fff") + "  " + s); } catch { }
             var progress = busy ? Progress(s) : null;
             if (progress != null) banner.SetDetail(progress);
+        }
+
+        /// <summary>
+        /// The Activity log is also written to ModLoader.log next to the settings, with times - so a start that goes wrong
+        /// can be looked at afterwards.
+        /// </summary>
+        void OpenFileLog()
+        {
+            try
+            {
+                var dir = GameEnv.DataDirFor(toolDir);
+                Directory.CreateDirectory(dir);
+                var stream = new FileStream(Path.Combine(dir, "ModLoader.log"), FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                fileLog = new StreamWriter(stream, new System.Text.UTF8Encoding(false)) { AutoFlush = true };
+                fileLog.WriteLine("Windows " + Environment.OSVersion.Version + (Environment.Is64BitOperatingSystem ? " 64-bit" : " 32-bit") +
+                                  ", .NET " + Environment.Version + (GameEnv.RunsOnWine ? ", Wine/Proton" : "") + ", program: " + Application.ExecutablePath);
+            }
+            catch { fileLog = null; }
         }
 
         static string Progress(string line)
@@ -686,6 +866,8 @@ namespace TG3ModLoader.Gui
             }
             if (!EnsureLauncherClosed()) return;
             SaveConfig();
+            CancelStatusCheck(); // a running check would only compete for the disk
+            statusRequest++;
             SetBusy(true, "Combining your mods…", "This usually takes a few seconds.");
             Log("");
             Log("=== Combine " + DateTime.Now.ToString("HH:mm:ss") + " ===");
@@ -706,7 +888,7 @@ namespace TG3ModLoader.Gui
                 foreach (var v in r.Violations) Log("Verification: " + v);
                 catalog = ModCatalog.Scan(env, LauncherConfig.Load(GameEnv.LauncherModsYml));
                 var man = Builder.ReadManifest(env);
-                if (r.Success) { last = ReportData.FromManifest(man); lastFingerprint = man?.Str("fingerprint"); upToDate = true; statusKnown = true; }
+                if (r.Success) { last = ReportData.FromManifest(man); lastFingerprint = man?.Str("fingerprint"); lastQuickFingerprint = man?.Str("quickFingerprint"); upToDate = true; statusKnown = true; }
                 firstStart = false;
                 FillMods();
                 FillConflicts();
@@ -969,6 +1151,10 @@ namespace TG3ModLoader.Gui
             var t = new Timer { Interval = 1000 };
             t.Tick += (s, a) => { t.Stop(); t.Dispose(); ApplyTaskbarIcon(); };
             t.Start();
+            shown = true;
+            var waiting = afterShown;
+            afterShown = null;
+            if (waiting != null) BeginInvoke(waiting);
         }
 
         void ApplyTaskbarIcon()
@@ -987,10 +1173,19 @@ namespace TG3ModLoader.Gui
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (busy && ThemedDialog.Show(this, BannerKind.Warning, "Still working", "The ModLoader is still busy. Close it anyway?",
+            // Looking for mods only reads - no need to ask; combining or a test run should not be cut off unasked.
+            if (busy && !loading && ThemedDialog.Show(this, BannerKind.Warning, "Still working", "The ModLoader is still busy. Close it anyway?",
                     new ThemedDialog.Choice("Keep open", DialogResult.Cancel), new ThemedDialog.Choice("Close", DialogResult.OK, ButtonKind.Primary)) != DialogResult.OK)
                 e.Cancel = true;
             base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            CancelStatusCheck();
+            try { fileLog?.Dispose(); } catch { }
+            fileLog = null;
+            base.OnFormClosed(e);
         }
 
         /// <summary>Header with the program icon, the name and a short description.</summary>

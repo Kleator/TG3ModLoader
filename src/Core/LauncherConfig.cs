@@ -73,8 +73,8 @@ namespace TG3ModLoader.Core
                 sb.Append("\r\n  id: ").Append(e.Id.ToString(CultureInfo.InvariantCulture));
                 sb.Append("\r\n  enabled: ").Append(e.Enabled ? "true" : "false");
             }
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            // Through a temporary file: a half-written list could make the Mod Launcher fail.
+            Util.TextIO.WriteAllTextSafely(path, sb.ToString());
         }
 
         public LauncherEntry FindFolder(string folder)

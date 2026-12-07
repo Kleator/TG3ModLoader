@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.3.1 - 2026-12-07
+
+- Much faster start: the window opens right away and your mods are looked up in the background.
+  Until now the ModLoader went through every file of every subscribed mod before it showed its
+  window. Every script mod contains the game's roughly 2000 script files, so with several of them
+  on a hard disk this could take minutes right after starting Windows, and it looked as if the
+  ModLoader did not start at all.
+- Faster check whether you need to combine again: Workshop mods are compared using Steam's own list
+  of installed Workshop items (folder mods are still checked file by file). Only the first start
+  after this update compares all files once.
+- Questions on the first start (desktop shortcut, mods switched on in the Mod Launcher) only appear
+  once the window is visible. Before, they could open behind other windows, and the ModLoader
+  seemed to hang.
+- Starting the ModLoader again while it is open brings its window to the front instead of opening a
+  second one.
+- Unexpected errors no longer close the ModLoader silently: a message says what happened, and the
+  details are saved to `ModLoader-error.log`. The window also writes its activity log to
+  `ModLoader.log`. Both files are next to your settings and help a lot when you report a problem.
+- Settings, `build_manifest.json` and the Mod Launcher's `mods.yml` are saved through a temporary
+  file, so a crash or a power cut while saving can no longer leave a half-written file behind. If
+  the settings file cannot be read (e.g. after editing it by hand), the ModLoader keeps it as
+  `ModLoader.config.json.broken`, takes over the mods, the order and the conflict choices of your
+  last combine and tells you so - instead of failing on every start.
+- First steps towards Linux and the Steam Deck (Proton): the ModLoader notices when it runs under
+  Wine/Proton and notes it in its logs, and it draws its check marks and arrows itself when the
+  Windows symbol font is missing. Running it there is still untested - see the readme.
+- No change to the merge logic - existing combinations stay valid.
+
 ## 1.3.0 - 2026-10-19
 
 - Ready for the Steam Workshop: a copy subscribed in the Workshop keeps its settings and the combined

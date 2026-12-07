@@ -29,11 +29,7 @@ namespace TG3ModLoader.Gui
         protected static void PaintText(Graphics g, string s, Font f, Rectangle r, Color c, TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter) =>
             TextRenderer.DrawText(g, s ?? "", f, r, c, flags | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
 
-        protected static void GlyphText(Graphics g, string glyph, float size, Rectangle r, Color c)
-        {
-            using (var f = Theme.Glyph(size))
-                TextRenderer.DrawText(g, glyph, f, r, c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-        }
+        protected static void GlyphText(Graphics g, string glyph, float size, Rectangle r, Color c) => Theme.DrawGlyph(g, glyph, size, r, c);
     }
 
     /// <summary>Wrapping text in a theme colour; grows to fit its text when <see cref="AutoHeight"/> is set.</summary>
@@ -86,11 +82,14 @@ namespace TG3ModLoader.Gui
             public override void DoDefaultAction() { if (button.Enabled) button.OnClick(EventArgs.Empty); }
         }
 
+        /// <summary>The icon is shown only if the icon font is installed (not on Wine/Proton).</summary>
+        bool ShowsGlyph => !string.IsNullOrEmpty(Glyph) && Theme.HasIconFont;
+
         public int PreferredWidth()
         {
             var font = Kind == ButtonKind.Ghost ? Theme.Body : Theme.Button;
             int w = Measure(base.Text, font) + S(Kind == ButtonKind.Ghost ? 22 : 34);
-            if (!string.IsNullOrEmpty(Glyph)) w += S(base.Text?.Length > 0 ? 26 : 16);
+            if (ShowsGlyph) w += S(base.Text?.Length > 0 ? 26 : 16);
             return w;
         }
 
@@ -142,7 +141,7 @@ namespace TG3ModLoader.Gui
 
             var font = Kind == ButtonKind.Ghost ? Theme.Body : Theme.Button;
             int textW = string.IsNullOrEmpty(base.Text) ? 0 : Measure(base.Text, font);
-            int glyphW = string.IsNullOrEmpty(Glyph) ? 0 : S(18);
+            int glyphW = ShowsGlyph ? S(18) : 0;
             int gap = glyphW > 0 && textW > 0 ? S(8) : 0;
             int x = (Width - (glyphW + gap + textW)) / 2;
             if (glyphW > 0) GlyphText(g, Glyph, 11f, new Rectangle(x, 0, glyphW, Height), fore);
@@ -1095,7 +1094,7 @@ namespace TG3ModLoader.Gui
             }
             var circle = new Rectangle(S(24), S(26), S(44), S(44));
             using (var b = new SolidBrush(soft)) g.FillEllipse(b, circle);
-            using (var f = Theme.Glyph(16f)) TextRenderer.DrawText(g, glyph, f, circle, strong, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            Theme.DrawGlyph(g, glyph, 16f, circle, strong);
 
             int x = S(84), textW = ClientSize.Width - S(110), y = S(28);
             int th = TextRenderer.MeasureText(title, Theme.Heading, new Size(textW, int.MaxValue), Wrap).Height;
@@ -1110,7 +1109,7 @@ namespace TG3ModLoader.Gui
             foreach (var l in lines)
             {
                 int lh = Math.Max(S(24), TextRenderer.MeasureText(l.Text, Theme.Body, new Size(textW - S(30), int.MaxValue), Wrap).Height);
-                using (var f = Theme.Glyph(10.5f)) TextRenderer.DrawText(g, l.Glyph, f, new Rectangle(x, y, S(22), S(22)), l.Color, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Theme.DrawGlyph(g, l.Glyph, 10.5f, new Rectangle(x, y, S(22), S(22)), l.Color);
                 TextRenderer.DrawText(g, l.Text, Theme.Body, new Rectangle(x + S(30), y + S(1), textW - S(30), lh), p.Text, Wrap);
                 y += lh + S(8);
             }
@@ -1166,9 +1165,10 @@ namespace TG3ModLoader.Gui
             public override Color SeparatorLight => Theme.P.Surface;
         }
 
-        /// <summary>Renders an icon glyph as a small image for menu items.</summary>
+        /// <summary>Renders an icon glyph as a small image for menu items (null without the icon font).</summary>
         public static Bitmap GlyphImage(string glyph, Color color, int size)
         {
+            if (!Theme.HasIconFont) return null;
             var bmp = new Bitmap(size, size);
             using (var g = Graphics.FromImage(bmp))
             using (var f = Theme.Glyph(size * 0.55f))

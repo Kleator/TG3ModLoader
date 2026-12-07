@@ -28,13 +28,27 @@ namespace TG3ModLoader.Core
         /// <summary>"file::path" -> mod id that should win this conflict.</summary>
         public Dictionary<string, string> ConflictOverrides = new Dictionary<string, string>(StringComparer.Ordinal);
         public bool Exists;
+        /// <summary>Set when the settings file could not be read (it is then kept as ModLoader.config.json.broken).</summary>
+        public string LoadProblem;
 
         public static ToolConfig Load(string path)
         {
             var c = new ToolConfig();
             if (!File.Exists(path)) return c;
-            var d = Json.Parse(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
-            if (d == null) return c;
+            Dictionary<string, object> d;
+            try
+            {
+                d = Json.Parse(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
+                if (d == null) throw new FormatException("no settings found in it");
+            }
+            catch (FormatException ex)
+            {
+                // E.g. cut off by a crash or power loss while it was written, or a typo after editing it by hand. Start with
+                // fresh settings instead of failing on every start, and keep the damaged file for a look.
+                c.LoadProblem = "The settings file could not be read (" + ex.Message + ") - starting with fresh settings.";
+                try { File.Copy(path, path + ".broken", true); c.LoadProblem += " The damaged file was kept as " + Path.GetFileName(path) + ".broken."; } catch { }
+                return c;
+            }
             c.Exists = true;
             c.GameDir = d.Str("gameDir");
             c.WorkshopDir = d.Str("workshopDir");
@@ -66,8 +80,7 @@ namespace TG3ModLoader.Core
                 ["mods"] = Mods.Select(m => (object)new Dictionary<string, object> { ["id"] = m.Id, ["name"] = m.Name, ["enabled"] = m.Enabled }).ToList(),
                 ["conflictOverrides"] = ConflictOverrides.ToDictionary(kv => kv.Key, kv => (object)kv.Value)
             };
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
-            File.WriteAllText(path, Json.Write(d), new UTF8Encoding(false));
+            TextIO.WriteAllTextSafely(path, Json.Write(d));
             Exists = true;
         }
 
@@ -117,6 +130,29 @@ namespace TG3ModLoader.Core
             var order = Mods.Select((s, i) => (s, i)).OrderBy(x => byId.TryGetValue(x.s.Id, out var m) ? m.LauncherIndex : int.MaxValue).ThenBy(x => x.i).Select(x => x.s).ToList();
             Mods = order;
             return added;
+        }
+
+        /// <summary>
+        /// Takes over the mods, their order and the conflict choices of the last combine (stored in build_manifest.json).
+        /// Used when the settings file was damaged: the Mod Launcher no longer knows the selection once it was combined.
+        /// Returns the number of mods that are selected again.
+        /// </summary>
+        public int RestoreFromManifest(List<ModInfo> catalog, Dictionary<string, object> manifest)
+        {
+            Reconcile(catalog);
+            if (manifest == null || !manifest.TryGetValue("mods", out var o) || !(o is List<object> list)) return 0;
+            var restored = new List<ModSelection>();
+            foreach (var id in list.OfType<Dictionary<string, object>>().Select(d => d.Str("id")))
+            {
+                var sel = Mods.FirstOrDefault(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase));
+                if (sel == null || restored.Contains(sel)) continue;
+                sel.Enabled = true;
+                restored.Add(sel);
+            }
+            Mods = restored.Concat(Mods.Where(m => !restored.Contains(m))).ToList();
+            foreach (var c in Builder.ConflictsFromManifest(manifest))
+                if (c.ByOverride && !string.IsNullOrEmpty(c.WinnerId)) ConflictOverrides[c.Id] = c.WinnerId;
+            return restored.Count;
         }
     }
 }

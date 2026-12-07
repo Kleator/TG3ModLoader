@@ -8,13 +8,26 @@ namespace TG3ModLoader.Util
     /// <summary>Minimal JSON reader/writer (objects become Dictionary, arrays List&lt;object&gt;).</summary>
     public static class Json
     {
+        /// <summary>Parses a JSON text; any malformed or cut-off text throws a <see cref="FormatException"/>.</summary>
         public static object Parse(string s)
         {
             int i = 0;
-            var v = ParseValue(s, ref i);
-            SkipWs(s, ref i);
-            if (i != s.Length) throw new FormatException("Unexpected data after JSON value at " + i);
-            return v;
+            try
+            {
+                var v = ParseValue(s, ref i);
+                SkipWs(s, ref i);
+                if (i != s.Length) throw new FormatException("Unexpected data after JSON value at " + i);
+                return v;
+            }
+            catch (Exception ex) when (ex is IndexOutOfRangeException || ex is ArgumentOutOfRangeException)
+            {
+                // A cut-off text (e.g. a file that was only half written) runs past its end.
+                throw new FormatException("Unexpected end of JSON", ex);
+            }
+            catch (OverflowException ex)
+            {
+                throw new FormatException("Number out of range at " + i, ex);
+            }
         }
 
         static void SkipWs(string s, ref int i)

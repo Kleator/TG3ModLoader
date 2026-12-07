@@ -29,6 +29,15 @@ own folder on every update.
 
 Requires Windows 10/11 (.NET Framework 4.8 is part of Windows) and Steam with The Guild 3 installed.
 
+**Steam Deck / Linux:** experimental and not tested yet. The program has to run through Proton in
+the game's own prefix with .NET Framework 4.8 installed there (Protontricks: `dotnet48`, then
+`protontricks-launch --appid 311260 TG3ModLoader.exe`); the steps are in
+[README.txt](README.txt) under *Steam Deck and Linux*. Reports on how it works are welcome.
+
+**Problems:** please open an [issue](https://github.com/Kleator/TG3ModLoader/issues) and attach
+`ModLoader.log` and, if it exists, `ModLoader-error.log` from the folder with the settings
+(**More > Open the settings and log folder**).
+
 ## The user interface
 
 <p align="center">
@@ -116,7 +125,8 @@ src/
   Merge/LineMerger.cs          line-based diff3 fallback
   Merge/Verifier.cs            change preservation check
   Merge/Out.cs                 output model / emitter
-  Util/                        diff (LCS), tar/zip reader, JSON, text decoding
+  Util/                        diff (LCS), tar/zip reader, JSON, Steam KeyValues (.acf/.vdf),
+                               text decoding, safe file writes
   Core/GameEnv.cs              game/workshop/launcher path detection
   Core/LauncherConfig.cs       reads/writes the launcher's mods.yml
   Core/ModCatalog.cs           scans Workshop and folder mods
@@ -227,6 +237,14 @@ as a crash, a plain vanilla copy loads fine - so the test run distinguishes both
 * The game cannot open paths with 260 or more characters - a mod folder that deep makes it crash while
   loading. The ModLoader warns when its output (or the launcher copy) would exceed that limit, and the
   test run refuses such folders. The ModLoader itself uses `\\?\` long paths.
+* Script mods are big: each one ships the complete script set (about 2000 files in about 1700
+  folders). Listing every file of every subscribed mod can take minutes on a hard disk right after
+  Windows starts, so the GUI opens first and scans in the background, and the "up to date" check
+  uses Steam's list of installed Workshop items instead of the files
+  (`steamapps/workshop/appworkshop_311260.acf`, `WorkshopItemsInstalled`: the `manifest` id and the
+  `size` of each item; every upload gets a new manifest id, while `timeupdated` also changes when
+  only the item's page is edited). Folder mods are still compared file by file, and the first start
+  after an update of the ModLoader compares all files once.
 * The launcher changes the current directory to the game folder and starts `Guild3.exe` relatively.
   Automation that sets `NoDefaultCurrentDirectoryInExePath` (some developer shells do) makes the launch
   fail with "file not found"; normal desktop sessions are not affected.

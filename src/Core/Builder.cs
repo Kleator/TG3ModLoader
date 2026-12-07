@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using TG3ModLoader.Merge;
 using TG3ModLoader.Script;
 using TG3ModLoader.Util;
@@ -45,6 +46,8 @@ namespace TG3ModLoader.Core
         public int OutputFiles;
         public TimeSpan Duration;
         public string Fingerprint;
+        /// <summary>The same inputs as <see cref="Fingerprint"/>, but Steam Workshop items by their installed version (see <see cref="Builder.QuickFingerprint"/>).</summary>
+        public string QuickFingerprint;
         public DateTime BuiltAt;
         public bool LauncherUpdated;
     }
@@ -52,7 +55,7 @@ namespace TG3ModLoader.Core
     /// <summary>Builds the merged mod from the selected mods and vanilla.</summary>
     public sealed class Builder
     {
-        public const string ToolVersion = "1.3.0";
+        public const string ToolVersion = "1.3.1";
         /// <summary>Version of the merge logic. Only a change here (not a cosmetic release) requires merging again.</summary>
         const string MergeEngineVersion = "1.1.0";
 
@@ -78,11 +81,18 @@ namespace TG3ModLoader.Core
             this.log = log ?? (_ => { });
         }
 
+        /// <summary>A file of a mod; size and time come from the folder listing (no extra disk access per file).</summary>
+        struct ModFile
+        {
+            public string Rel, Full;
+            public long Size, WriteTicks;
+        }
+
         sealed class ModInput
         {
             public ModInfo Info;
             public ModVersion V;
-            public Dictionary<string, (string Rel, string Full)> Files = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
+            public Dictionary<string, ModFile> Files = new Dictionary<string, ModFile>(StringComparer.Ordinal);
             public ModStats Stats;
         }
 
@@ -163,19 +173,14 @@ namespace TG3ModLoader.Core
                 for (int i = 0; i < selected.Count; i++)
                 {
                     var m = selected[i];
-                    var inp = new ModInput
-                    {
-                        Info = m,
-                        V = Version(m, i, selected.Count),
-                        Stats = new ModStats { Id = m.Id, Name = m.Name, Position = i + 1, Kind = m.Kind }
-                    };
-                    if (m.MediaDir != null) AddFiles(inp, m.MediaDir, "media/");
-                    if (m.MapsDir != null && m.Kind == ModKind.Mixed && cfg.IncludeMapsOfMixedMods) AddFiles(inp, m.MapsDir, "maps/");
+                    var inp = Input(m, i, selected.Count);
+                    inp.Stats = new ModStats { Id = m.Id, Name = m.Name, Position = i + 1, Kind = m.Kind };
                     inputs.Add(inp);
                     r.Mods.Add(inp.Stats);
                     log("  " + (i + 1) + ". " + m.Name + " [" + m.Id + "] - " + inp.Files.Count + " files");
                 }
                 r.Fingerprint = ComputeFingerprint(inputs);
+                r.QuickFingerprint = ComputeQuickFingerprint(selected, i => inputs[i]);
 
                 // Union of all paths: complete vanilla script set + everything the mods provide.
                 var allKeys = new SortedSet<string>(vanilla.Keys, StringComparer.Ordinal);
@@ -272,15 +277,26 @@ namespace TG3ModLoader.Core
                 r.Warnings.Add("The longest file path for " + what + " has " + len + " characters - The Guild 3 cannot open paths with 260 or more characters (" + root + "). Use a shorter folder.");
         }
 
+        /// <summary>The files of a mod in the order of the list (media\, and maps\ of mods with maps and scripts).</summary>
+        ModInput Input(ModInfo m, int index, int count)
+        {
+            var inp = new ModInput { Info = m, V = Version(m, index, count) };
+            if (m.MediaDir != null) AddFiles(inp, m.MediaDir, "media/");
+            if (m.MapsDir != null && m.Kind == ModKind.Mixed && cfg.IncludeMapsOfMixedMods) AddFiles(inp, m.MapsDir, "maps/");
+            return inp;
+        }
+
         static void AddFiles(ModInput inp, string root, string prefix)
         {
             root = TextIO.LongPath(root);
-            foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            // FileInfo objects of a folder listing already carry size and time: no extra disk access per file.
+            foreach (var fi in new DirectoryInfo(root).EnumerateFiles("*", SearchOption.AllDirectories))
             {
+                var f = fi.FullName;
                 var rel = prefix + TextIO.NormPath(f.Substring(root.Length));
-                var name = Path.GetFileName(f);
+                var name = fi.Name;
                 if (name.Equals("scripts.log", StringComparison.OrdinalIgnoreCase) || name.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase) || name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
-                inp.Files[TextIO.Key(rel)] = (rel, f);
+                inp.Files[TextIO.Key(rel)] = new ModFile { Rel = rel, Full = f, Size = fi.Length, WriteTicks = fi.LastWriteTimeUtc.Ticks };
             }
         }
 
@@ -309,7 +325,7 @@ namespace TG3ModLoader.Core
             string rel = vanilla.TryGetValue(key, out var vv) ? vv.Path : inputs.Select(i => i.Files.TryGetValue(key, out var f) ? f.Rel : null).First(x => x != null);
             var present = new List<Present>();
             foreach (var inp in inputs)
-                if (inp.Files.TryGetValue(key, out var f)) present.Add(new Present { Inp = inp, Full = f.Full, Size = new FileInfo(f.Full).Length });
+                if (inp.Files.TryGetValue(key, out var f)) present.Add(new Present { Inp = inp, Full = f.Full, Size = f.Size });
 
             bool isMap = key.StartsWith("maps/", StringComparison.Ordinal);
             byte[] baseData = isMap ? null : GetBase(key, rel, vanilla, out _);
@@ -584,29 +600,94 @@ namespace TG3ModLoader.Core
             return true;
         }
 
-        string ComputeFingerprint(List<ModInput> inputs)
+        /// <summary>Everything besides the mods' files that a combine depends on (merge logic, game scripts, settings, conflict choices).</summary>
+        void AppendSettings(StringBuilder sb)
         {
-            var sb = new StringBuilder();
             sb.Append(MergeEngineVersion).Append('|');
             var vf = new FileInfo(env.ScriptsArchive);
             sb.Append(vf.Exists ? vf.Length + ":" + vf.LastWriteTimeUtc.Ticks : "-").Append('|');
             sb.Append(cfg.IncludeMapsOfMixedMods).Append('|');
             foreach (var kv in cfg.ConflictOverrides.OrderBy(k => k.Key, StringComparer.Ordinal)) sb.Append(kv.Key).Append('=').Append(kv.Value).Append(';');
-            foreach (var inp in inputs)
-            {
-                sb.Append('#').Append(inp.V.Id).Append(':');
-                foreach (var kv in inp.Files.OrderBy(k => k.Key, StringComparer.Ordinal))
-                {
-                    var fi = new FileInfo(kv.Value.Full);
-                    sb.Append(kv.Key).Append(',').Append(fi.Length).Append(',').Append(fi.LastWriteTimeUtc.Ticks).Append(';');
-                }
-            }
+        }
+
+        static void AppendFiles(StringBuilder sb, ModInput inp)
+        {
+            sb.Append('#').Append(inp.V.Id).Append(':');
+            foreach (var kv in inp.Files.OrderBy(k => k.Key, StringComparer.Ordinal))
+                sb.Append(kv.Key).Append(',').Append(kv.Value.Size).Append(',').Append(kv.Value.WriteTicks).Append(';');
+        }
+
+        static string Sha1(StringBuilder sb)
+        {
             using (var sha = SHA1.Create())
                 return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()))).Replace("-", "").ToLowerInvariant();
         }
 
-        /// <summary>Fingerprint of the current inputs, used to detect whether a rebuild is required.</summary>
-        public string CurrentFingerprint()
+        /// <summary>Exact fingerprint of the inputs: every file of every mod with its size and time.</summary>
+        string ComputeFingerprint(List<ModInput> inputs)
+        {
+            var sb = new StringBuilder();
+            AppendSettings(sb);
+            foreach (var inp in inputs) AppendFiles(sb, inp);
+            return Sha1(sb);
+        }
+
+        /// <summary>
+        /// Format tag in front of every quick fingerprint. A stored quick fingerprint with another tag (a later change of
+        /// what it contains) is not compared - the exact check then runs once and stores a new one.
+        /// </summary>
+        public const string QuickFormat = "quick1:";
+
+        /// <summary>
+        /// Like <see cref="ComputeFingerprint"/>, but a Steam Workshop item counts with the version Steam has installed
+        /// (from appworkshop_311260.acf) instead of the size and time of each of its files. That needs no folder reads at
+        /// all, so the status is known right after the start even on a hard disk; folder mods are still listed file by file.
+        /// </summary>
+        string ComputeQuickFingerprint(List<ModInfo> selected, Func<int, ModInput> input)
+        {
+            var steam = InstalledWorkshopItems();
+            var sb = new StringBuilder();
+            AppendSettings(sb);
+            for (int i = 0; i < selected.Count; i++)
+            {
+                var m = selected[i];
+                if (m.IsWorkshop && steam.TryGetValue(m.Id, out var version)) sb.Append('#').Append(m.Id).Append(":steam,").Append(version).Append(';');
+                else AppendFiles(sb, input(i));
+            }
+            return QuickFormat + Sha1(sb);
+        }
+
+        /// <summary>
+        /// Workshop item id -> "manifest,size" of the version Steam has installed (empty if unknown). Every upload of an item
+        /// gets a new manifest id; the time of the item is left out on purpose, because Steam also changes it when only the
+        /// item's page (description, pictures) was edited.
+        /// </summary>
+        Dictionary<string, string> InstalledWorkshopItems()
+        {
+            var res = new Dictionary<string, string>(StringComparer.Ordinal);
+            try
+            {
+                var path = env.WorkshopAcfPath;
+                if (path == null || !File.Exists(path)) return res;
+                var items = Vdf.Parse(File.ReadAllText(path)).Child("AppWorkshop").Child("WorkshopItemsInstalled");
+                if (items == null) return res;
+                foreach (var kv in items)
+                {
+                    var item = kv.Value as Dictionary<string, object>;
+                    var manifest = item.Value("manifest");
+                    if (string.IsNullOrEmpty(manifest)) continue;
+                    res[kv.Key] = manifest + "," + item.Value("size");
+                }
+            }
+            catch { res.Clear(); }
+            return res;
+        }
+
+        /// <summary>
+        /// Exact fingerprint of the current inputs, used to detect whether a rebuild is required. Lists every folder of the
+        /// selected mods - on a hard disk that can take a while; <paramref name="progress"/> gets (mods done, mods).
+        /// </summary>
+        public string CurrentFingerprint(Action<int, int> progress = null, CancellationToken cancel = default(CancellationToken))
         {
             var lc = LauncherConfig.Load(GameEnv.LauncherModsYml);
             var catalog = ModCatalog.Scan(env, lc);
@@ -614,13 +695,37 @@ namespace TG3ModLoader.Core
             var inputs = new List<ModInput>();
             for (int i = 0; i < selected.Count; i++)
             {
-                var m = selected[i];
-                var inp = new ModInput { Info = m, V = Version(m, i, selected.Count) };
-                if (m.MediaDir != null) AddFiles(inp, m.MediaDir, "media/");
-                if (m.MapsDir != null && m.Kind == ModKind.Mixed && cfg.IncludeMapsOfMixedMods) AddFiles(inp, m.MapsDir, "maps/");
-                inputs.Add(inp);
+                cancel.ThrowIfCancellationRequested();
+                progress?.Invoke(i, selected.Count);
+                inputs.Add(Input(selected[i], i, selected.Count));
             }
             return ComputeFingerprint(inputs);
+        }
+
+        /// <summary>Quick fingerprint of the current inputs (see <see cref="ComputeQuickFingerprint"/>).</summary>
+        public string QuickFingerprint()
+        {
+            var lc = LauncherConfig.Load(GameEnv.LauncherModsYml);
+            var catalog = ModCatalog.Scan(env, lc);
+            var selected = SelectedMods(catalog, null);
+            return ComputeQuickFingerprint(selected, i => Input(selected[i], i, selected.Count));
+        }
+
+        /// <summary>
+        /// Adds the quick fingerprint to the manifest of the last combine - after the exact check confirmed that the inputs
+        /// are still those of that combine (manifests of version 1.3.0 and older have none).
+        /// </summary>
+        public static bool StoreQuickFingerprint(GameEnv env, string fingerprint, string quick)
+        {
+            try
+            {
+                var man = ReadManifest(env);
+                if (man == null || quick == null || man.Str("fingerprint") != fingerprint) return false;
+                man["quickFingerprint"] = quick;
+                TextIO.WriteAllTextSafely(env.ManifestPath, Json.Write(man));
+                return true;
+            }
+            catch { return false; }
         }
 
         void WriteManifest(BuildResult r, List<ModInfo> selected)
@@ -630,6 +735,7 @@ namespace TG3ModLoader.Core
                 ["toolVersion"] = ToolVersion,
                 ["builtAt"] = r.BuiltAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
                 ["fingerprint"] = r.Fingerprint,
+                ["quickFingerprint"] = r.QuickFingerprint,
                 ["outputDir"] = env.OutputModDir,
                 ["outputFiles"] = r.OutputFiles,
                 ["mergedFiles"] = r.Files.Count(f => f.Method == "structural" || f.Method == "line"),
@@ -644,7 +750,7 @@ namespace TG3ModLoader.Core
                 }).ToList()
             };
             ReportData.FromResult(r, env).WriteTo(d);
-            File.WriteAllText(env.ManifestPath, Json.Write(d), new UTF8Encoding(false));
+            TextIO.WriteAllTextSafely(env.ManifestPath, Json.Write(d));
         }
 
         /// <summary>Restores the conflict list of the last build from the manifest.</summary>

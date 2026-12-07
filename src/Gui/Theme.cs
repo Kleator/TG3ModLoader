@@ -102,8 +102,15 @@ namespace TG3ModLoader.Gui
         }
 
         // ---- Fonts ----
+        /// <summary>Names of the installed font families, read once (each read lists every installed font).</summary>
+        static readonly System.Collections.Generic.HashSet<string> InstalledFonts = ReadInstalledFonts();
         static readonly string UiFamily = FontExists("Segoe UI Variable Text") ? "Segoe UI Variable Text" : "Segoe UI";
-        static readonly string GlyphFamily = FontExists("Segoe Fluent Icons") ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
+        static readonly string GlyphFamily = FontExists("Segoe Fluent Icons") ? "Segoe Fluent Icons" : FontExists("Segoe MDL2 Assets") ? "Segoe MDL2 Assets" : null;
+        /// <summary>
+        /// False when no Windows icon font is installed (Wine/Proton on Linux and the Steam Deck): icons are then left out,
+        /// and the essential ones (check mark, arrows) are drawn as shapes - see <see cref="DrawGlyph"/>.
+        /// </summary>
+        public static bool HasIconFont => GlyphFamily != null;
         public static readonly Font Body = new Font(UiFamily, 10f);
         public static readonly Font BodyBold = new Font(UiFamily, 10f, FontStyle.Bold);
         public static readonly Font Small = new Font(UiFamily, 9f);
@@ -112,9 +119,51 @@ namespace TG3ModLoader.Gui
         public static readonly Font Heading = new Font(UiFamily, 12.5f, FontStyle.Bold);
         public static readonly Font Button = new Font(UiFamily, 10f, FontStyle.Bold);
         public static readonly Font Mono = new Font(FontExists("Cascadia Mono") ? "Cascadia Mono" : "Consolas", 9.5f);
-        public static Font Glyph(float size) => new Font(GlyphFamily, size);
+        public static Font Glyph(float size) => new Font(GlyphFamily ?? UiFamily, size);
 
-        static bool FontExists(string name) => new InstalledFontCollection().Families.Any(f => f.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        static System.Collections.Generic.HashSet<string> ReadInstalledFonts()
+        {
+            var set = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (var fonts = new InstalledFontCollection())
+                    foreach (var f in fonts.Families) set.Add(f.Name);
+            }
+            catch { }
+            return set;
+        }
+
+        static bool FontExists(string name) => InstalledFonts.Contains(name);
+
+        /// <summary>
+        /// Draws an icon glyph centred in <paramref name="r"/>. Without an icon font the check mark and the arrows are drawn
+        /// as shapes (they carry meaning, e.g. a ticked mod), all other icons are left out.
+        /// </summary>
+        public static void DrawGlyph(Graphics g, string glyph, float size, Rectangle r, Color c)
+        {
+            if (string.IsNullOrEmpty(glyph)) return;
+            if (HasIconFont)
+            {
+                using (var f = Glyph(size))
+                    TextRenderer.DrawText(g, glyph, f, r, c, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                return;
+            }
+            float s = size * g.DpiY / 72f * 0.8f; // roughly the height of the glyph in pixels
+            float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
+            var old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(c, Math.Max(1.5f, s / 7f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            using (var brush = new SolidBrush(c))
+            {
+                if (glyph == GCheck)
+                    g.DrawLines(pen, new[] { new PointF(cx - s * 0.42f, cy + s * 0.02f), new PointF(cx - s * 0.12f, cy + s * 0.32f), new PointF(cx + s * 0.45f, cy - s * 0.30f) });
+                else if (glyph == GUp)
+                    g.FillPolygon(brush, new[] { new PointF(cx, cy - s * 0.30f), new PointF(cx + s * 0.40f, cy + s * 0.22f), new PointF(cx - s * 0.40f, cy + s * 0.22f) });
+                else if (glyph == GDown)
+                    g.FillPolygon(brush, new[] { new PointF(cx, cy + s * 0.30f), new PointF(cx + s * 0.40f, cy - s * 0.22f), new PointF(cx - s * 0.40f, cy - s * 0.22f) });
+            }
+            g.SmoothingMode = old;
+        }
 
         // Segoe MDL2 / Fluent icon code points
         public const string GCheck = "", GWarning = "", GInfo = "", GError = "", GPlay = "", GRefresh = "",

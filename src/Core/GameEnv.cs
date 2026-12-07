@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
@@ -43,6 +44,39 @@ namespace TG3ModLoader.Core
 
         public bool GameFound => GameDir != null && File.Exists(GameExe);
         public bool WorkshopFound => WorkshopDir != null && Directory.Exists(WorkshopDir);
+
+        /// <summary>
+        /// Steam's list of the game's installed Workshop items (...\steamapps\workshop\appworkshop_311260.acf, next to the
+        /// content folder). Steam updates it whenever it downloads a new version of an item.
+        /// </summary>
+        public string WorkshopAcfPath
+        {
+            get
+            {
+                try
+                {
+                    var workshop = WorkshopDir == null ? null : Directory.GetParent(Normalize(WorkshopDir))?.Parent;
+                    return workshop == null ? null : Path.Combine(workshop.FullName, "appworkshop_" + AppId + ".acf");
+                }
+                catch { return null; }
+            }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)] static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+        /// <summary>True when the program runs on Linux through Wine or Proton (e.g. on the Steam Deck).</summary>
+        public static readonly bool RunsOnWine = DetectWine();
+
+        static bool DetectWine()
+        {
+            try
+            {
+                var ntdll = GetModuleHandle("ntdll.dll");
+                return ntdll != IntPtr.Zero && GetProcAddress(ntdll, "wine_get_version") != IntPtr.Zero;
+            }
+            catch { return false; }
+        }
 
         static string Normalize(string dir)
         {

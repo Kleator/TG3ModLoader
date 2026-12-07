@@ -17,8 +17,11 @@ namespace TG3ModLoader.Core
         public string MediaDir;
         public string MapsDir;
         public bool IsWorkshop;
-        public int MediaFiles;
-        public int MapFiles;
+        public bool HasMedia;
+        public bool HasMaps;
+        /// <summary>Number of files in media\ and maps\ - only counted on request (-1 = not counted, see <see cref="ModCatalog.Scan"/>).</summary>
+        public int MediaFiles = -1;
+        public int MapFiles = -1;
         public bool InLauncher;
         public bool LauncherEnabled;
         public int LauncherIndex = int.MaxValue;
@@ -46,7 +49,12 @@ namespace TG3ModLoader.Core
 
     public static class ModCatalog
     {
-        public static List<ModInfo> Scan(GameEnv env, LauncherConfig lc)
+        /// <summary>
+        /// Finds all mods: Steam Workshop items and folder mods of the Mod Launcher. Only looks whether a mod has files in
+        /// media\ and maps\ - counting them (<paramref name="countFiles"/>) reads every folder of every mod, which takes
+        /// minutes on a hard disk when the folders are not cached (a script mod brings about 1700 folders).
+        /// </summary>
+        public static List<ModInfo> Scan(GameEnv env, LauncherConfig lc, bool countFiles = false)
         {
             var mods = new Dictionary<string, ModInfo>(StringComparer.OrdinalIgnoreCase);
             if (env.WorkshopFound)
@@ -56,7 +64,7 @@ namespace TG3ModLoader.Core
                     var name = Path.GetFileName(dir);
                     if (!name.All(char.IsDigit)) continue;
                     if (GameEnv.IsModLoaderFolder(dir)) continue; // the ModLoader itself, subscribed in the Workshop
-                    var m = Inspect(dir);
+                    var m = Inspect(dir, countFiles);
                     m.Id = name;
                     m.Name = name;
                     m.IsWorkshop = true;
@@ -73,7 +81,7 @@ namespace TG3ModLoader.Core
                     if (e.Key == ownOutput || IsModLoaderOutput(e.Name) || GameEnv.IsModLoaderFolder(e.Name)) continue;
                     if (!mods.TryGetValue(e.Key, out m))
                     {
-                        m = Directory.Exists(e.Name) ? Inspect(e.Name) : new ModInfo { Dir = e.Name, Missing = true, Kind = ModKind.Empty };
+                        m = Directory.Exists(e.Name) ? Inspect(e.Name, countFiles) : new ModInfo { Dir = e.Name, Missing = true, Kind = ModKind.Empty };
                         m.Id = e.Key;
                         mods[m.Id] = m;
                     }
@@ -117,19 +125,36 @@ namespace TG3ModLoader.Core
             catch { return false; }
         }
 
-        public static ModInfo Inspect(string dir)
+        public static ModInfo Inspect(string dir, bool countFiles = false)
         {
             var m = new ModInfo { Dir = dir };
             m.MediaDir = FindSub(dir, "media");
             m.MapsDir = FindSub(dir, "maps");
-            m.MediaFiles = m.MediaDir != null ? Directory.EnumerateFiles(Util.TextIO.LongPath(m.MediaDir), "*", SearchOption.AllDirectories).Count() : 0;
-            m.MapFiles = m.MapsDir != null ? Directory.EnumerateFiles(Util.TextIO.LongPath(m.MapsDir), "*", SearchOption.AllDirectories).Count() : 0;
-            if (m.MediaFiles > 0 && m.MapFiles > 0) m.Kind = ModKind.Mixed;
-            else if (m.MediaFiles > 0) m.Kind = ModKind.Content;
-            else if (m.MapFiles > 0) m.Kind = ModKind.Map;
+            if (countFiles)
+            {
+                m.MediaFiles = CountFiles(m.MediaDir);
+                m.MapFiles = CountFiles(m.MapsDir);
+                m.HasMedia = m.MediaFiles > 0;
+                m.HasMaps = m.MapFiles > 0;
+            }
+            else
+            {
+                // Stops at the first file: a few folder reads per mod instead of all of them.
+                m.HasMedia = HasFiles(m.MediaDir);
+                m.HasMaps = HasFiles(m.MapsDir);
+            }
+            if (m.HasMedia && m.HasMaps) m.Kind = ModKind.Mixed;
+            else if (m.HasMedia) m.Kind = ModKind.Content;
+            else if (m.HasMaps) m.Kind = ModKind.Map;
             else m.Kind = ModKind.Empty;
             return m;
         }
+
+        static IEnumerable<string> FilesBelow(string dir) => Directory.EnumerateFiles(Util.TextIO.LongPath(dir), "*", SearchOption.AllDirectories);
+
+        static bool HasFiles(string dir) => dir != null && FilesBelow(dir).Any();
+
+        static int CountFiles(string dir) => dir != null ? FilesBelow(dir).Count() : 0;
 
         static string FindSub(string dir, string name)
         {

@@ -90,5 +90,28 @@ namespace TG3ModLoader.Util
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             File.WriteAllBytes(path, data);
         }
+
+        /// <summary>
+        /// Writes a settings file (UTF-8) through a temporary file, so that a crash or power loss while writing never
+        /// leaves a half-written file behind.
+        /// </summary>
+        public static void WriteAllTextSafely(string path, string text)
+        {
+            path = Path.GetFullPath(path);
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, text, new UTF8Encoding(false));
+            try
+            {
+                if (File.Exists(path)) File.Replace(tmp, path, null, true);
+                else File.Move(tmp, path);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is PlatformNotSupportedException)
+            {
+                // File.Replace is not available on every file system - fall back to a plain copy.
+                File.Copy(tmp, path, true);
+                File.Delete(tmp);
+            }
+        }
     }
 }

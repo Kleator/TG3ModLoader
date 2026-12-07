@@ -89,6 +89,10 @@ WHAT CAN BE COMBINED
 
 TROUBLESHOOTING
 ---------------
+* The ModLoader does not seem to start: its window appears within a few seconds and shows "Looking
+  for your mods..." while it reads your mod folders. Right after starting Windows this can take a
+  while if your games are on a hard disk. If no window appears at all, please report it (see the
+  last point).
 * The Mod Launcher says "Error copying / conflicting mod": a gameplay mod is switched on in the
   launcher next to "MergedMod". Tick it in the ModLoader and combine again (the ModLoader then
   switches it off in the launcher), or switch it off in the launcher yourself.
@@ -97,6 +101,32 @@ TROUBLESHOOTING
   game crash - the ModLoader warns about both.
 * A change of a mod is missing in the game: combine again after Workshop updates, and look at the
   "Conflicts" tab - another mod may change the same setting.
+* Reporting a problem: write in the comments of the ModLoader in the Steam Workshop or open an issue
+  at https://github.com/Kleator/TG3ModLoader/issues, and add the file ModLoader.log - and
+  ModLoader-error.log, if there is one. Both are in the folder with your settings ("More > Open the
+  settings and log folder", or see FILES below).
+
+STEAM DECK AND LINUX (EXPERIMENTAL)
+-----------------------------------
+The ModLoader is a Windows program. On the Steam Deck and on Linux it can only run through Proton,
+in the same Proton prefix as the game, with Microsoft .NET Framework 4.8 installed there. This has
+NOT been tested yet - the steps below are a starting point, and the official Mod Launcher has to
+work on your system as well. If you try it, please tell us in the comments whether it worked.
+1. Start The Guild 3 through Steam once, so that its Proton prefix exists.
+2. Install Protontricks (Steam Deck: Desktop Mode > Discover > "Protontricks"). If your games are on
+   an SD card, allow Protontricks to read it (once, in Konsole):
+     flatpak override --user --filesystem=/run/media com.github.Matoking.protontricks
+3. Install .NET Framework 4.8 into the game's prefix (this takes a while):
+     flatpak run com.github.Matoking.protontricks 311260 dotnet48
+4. Start the ModLoader in the game's prefix. Use the path of YOUR TG3ModLoader.exe - it is in a
+   folder below steamapps/workshop/content/311260/ (internal storage:
+   /home/deck/.local/share/Steam/steamapps/..., SD card: /run/media/<card>/steamapps/...):
+     flatpak run --command=protontricks-launch com.github.Matoking.protontricks --appid 311260 "<path to TG3ModLoader.exe>"
+5. Tick and order your mods, click "Combine only" and close the ModLoader.
+6. Start The Guild 3 in Steam with the Mod Launcher (Steam asks which launch option to use) and
+   click "Play" there - "MergedMod" is already switched on.
+Without Flatpak the commands are: protontricks 311260 dotnet48
+                                  protontricks-launch --appid 311260 "<path to TG3ModLoader.exe>"
 
 FILES
 -----
@@ -107,6 +137,8 @@ MergedMod\                 the combined mod (switched on in the Mod Launcher)
 ModLoader.config.json      your selection, order and conflict choices
 ModLoader_Report.html      the report of the last combine
 build_manifest.json        details of the last combine
+ModLoader.log              what the ModLoader did since it was last opened (for problem reports)
+ModLoader-error.log        details of unexpected errors (only there if one happened)
 %LOCALAPPDATA%\Guild3ModLauncher\mods.yml.modloader_backup
                            backup of the Mod Launcher settings before the first change
 
